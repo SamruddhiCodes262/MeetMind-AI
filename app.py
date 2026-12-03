@@ -15,10 +15,11 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from reportlab.lib.units import mm
+from xml.sax.saxutils import escape
 
-# ------------------------------------------------------------
-# PAGE CONFIGURATION
-# ------------------------------------------------------------
+# ============================================================
+# MEETMIND AI - COMPLETE UPDATED APPLICATION
+# ============================================================
 
 st.set_page_config(
     page_title="MeetMind AI",
@@ -83,12 +84,6 @@ p,label {color:#dce3f5}
     font-weight:700;
     font-family:'Space Grotesk';
 }
-.panel {
-    background:#141e34;
-    border:1px solid #2c3a59;
-    border-radius:18px;
-    padding:20px;
-}
 .stTextArea textarea {
     background:white!important;
     color:#172033!important;
@@ -111,121 +106,119 @@ hr {border-color:#293650!important}
 """, unsafe_allow_html=True)
 
 COLS = [
-    "Task",
-    "Responsible Person",
-    "Deadline",
-    "Priority",
-    "Status",
-    "Confidence",
-    "Validation"
+    "Task", "Responsible Person", "Deadline",
+    "Priority", "Status", "Confidence", "Validation"
 ]
 
-# ------------------------------------------------------------
+# ============================================================
 # SESSION STATE
-# ------------------------------------------------------------
+# ============================================================
 
 if "meetings" not in st.session_state:
     st.session_state.meetings = []
 
-if "current_transcript" not in st.session_state:
-    st.session_state.current_transcript = ""
+if "latest_meeting_id" not in st.session_state:
+    st.session_state.latest_meeting_id = None
 
-if "latest_meeting" not in st.session_state:
-    st.session_state.latest_meeting = None
-
-# ------------------------------------------------------------
-# TEXT EXTRACTION
-# ------------------------------------------------------------
+# ============================================================
+# TRANSCRIPT EXTRACTION
+# ============================================================
 
 def extract_uploaded_text(uploaded_file):
-    name = uploaded_file.name.lower()
 
-    if name.endswith(".txt"):
+    filename = uploaded_file.name.lower()
+
+    if filename.endswith(".txt"):
         return uploaded_file.getvalue().decode(
             "utf-8", errors="ignore"
         )
 
-    if name.endswith(".pdf"):
+    if filename.endswith(".pdf"):
         reader = PdfReader(uploaded_file)
-        pages = []
+        return "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
 
-        for page in reader.pages:
-            pages.append(page.extract_text() or "")
+    raise ValueError("Please upload a PDF or TXT file.")
 
-        return "\n".join(pages)
-
-    raise ValueError("Only TXT and PDF files are supported.")
-
-# ------------------------------------------------------------
-# GEMINI AI ANALYSIS
-# ------------------------------------------------------------
+# ============================================================
+# GEMINI AI - INTERACTIONS API
+# ============================================================
 
 def ai_analyze(transcript, api_key):
 
     client = genai.Client(api_key=api_key)
 
     prompt = f"""
-You are MeetMind AI, a meeting action-item extraction assistant.
+You are MeetMind AI, a professional meeting intelligence assistant.
 
-Analyze the transcript carefully.
+Analyze the meeting transcript and return ONLY valid JSON.
 
-Return ONLY valid JSON with this exact structure:
+Use this exact structure:
 
 {{
   "meeting_title": "Short meeting title",
-  "summary": "A concise meeting summary",
-  "key_decisions": ["Decision 1"],
+  "summary": "3 to 6 sentence meeting summary",
+  "key_decisions": ["Decision 1", "Decision 2"],
   "action_items": [
     {{
-      "task": "Specific action to complete",
-      "responsible_person": "Speaker name or Not specified",
+      "task": "Specific task",
+      "responsible_person": "Person name or Not specified",
       "deadline": "Deadline phrase or Not specified",
-      "priority": "High, Medium or Low",
+      "priority": "High, Medium, or Low",
       "status": "Pending",
-      "confidence": 85,
-      "evidence": "Exact short phrase supporting the task"
+      "confidence": 90,
+      "evidence": "Supporting transcript phrase"
     }}
   ]
 }}
 
-RULES:
+IMPORTANT RULES:
+
 1. Identify speakers and their statements.
-2. Assign an owner only when the transcript clearly supports it.
-3. Never invent a person, task or deadline.
-4. If the owner is unclear, write Not specified.
-5. Preserve deadline expressions as spoken.
-6. Do not invent calendar dates.
-7. Remove repeated action items.
-8. High priority means urgent or critical.
-9. Medium is the normal default.
-10. Low means explicitly optional or non-urgent.
-11. Confidence must be an integer from 0 to 100.
-12. Confidence is an estimated AI assessment, not a calibrated probability.
-13. Evidence must quote or closely reflect the transcript.
-14. Do not treat general discussion as a commitment.
-15. Return an empty action_items array if no genuine tasks exist.
+2. Extract genuine commitments and assigned tasks only.
+3. Never invent names, tasks or deadlines.
+4. Assign an owner only when supported by the transcript.
+5. Use Not specified when an owner is missing.
+6. Preserve deadline expressions as spoken.
+7. Do not invent calendar dates.
+8. Remove duplicate action items.
+9. High priority means urgent or critical.
+10. Medium is the normal priority.
+11. Low means explicitly optional or non-urgent.
+12. Confidence must be an integer from 0 to 100.
+13. Confidence is an AI estimate, not a calibrated probability.
+14. Evidence should reflect the transcript.
+15. Return an empty action_items array if there are no tasks.
 
 TRANSCRIPT:
 {transcript}
 """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "temperature": 0.2
-        }
+    response = client.interactions.create(
+        model="gemini-3.5-flash-lite",
+        input=prompt
     )
 
-    raw = (response.text or "").strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
+    raw = (response.output_text or "").strip()
 
-    return json.loads(raw)
+    raw = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        raw
+    )
 
-# ------------------------------------------------------------
-# VALIDATE DEADLINES
-# ------------------------------------------------------------
+    result = json.loads(raw)
+
+    if not isinstance(result, dict):
+        raise ValueError("AI returned an invalid response.")
+
+    return result
+
+# ============================================================
+# DEADLINE VALIDATION
+# ============================================================
 
 def validate_deadline(deadline):
 
@@ -249,9 +242,9 @@ def validate_deadline(deadline):
 
     return parsed.strftime("%d %b %Y"), "Date recognized"
 
-# ------------------------------------------------------------
-# CLEAN AND VALIDATE ACTION ITEMS
-# ------------------------------------------------------------
+# ============================================================
+# ACTION ITEM CLEANING AND VALIDATION
+# ============================================================
 
 def make_tasks(data):
 
@@ -278,10 +271,7 @@ def make_tasks(data):
             item.get("responsible_person", "Not specified")
         ).strip()
 
-        if not owner:
-            owner = "Not specified"
-
-        if owner.lower() in ["none", "null", "unknown"]:
+        if owner.lower() in ["", "none", "null", "unknown"]:
             owner = "Not specified"
 
         deadline, date_status = validate_deadline(
@@ -299,9 +289,7 @@ def make_tasks(data):
             item.get("status", "Pending")
         ).title()
 
-        if status not in [
-            "Pending", "In Progress", "Completed"
-        ]:
+        if status not in ["Pending", "In Progress", "Completed"]:
             status = "Pending"
 
         try:
@@ -339,19 +327,19 @@ def make_tasks(data):
 
     return pd.DataFrame(rows, columns=COLS)
 
-# ------------------------------------------------------------
+# ============================================================
 # PDF REPORT
-# ------------------------------------------------------------
+# ============================================================
 
 def create_pdf(meeting):
 
     buffer = io.BytesIO()
 
-    document = SimpleDocTemplate(
+    doc = SimpleDocTemplate(
         buffer,
         pagesize=A4,
-        rightMargin=15*mm,
-        leftMargin=15*mm
+        rightMargin=15 * mm,
+        leftMargin=15 * mm
     )
 
     styles = getSampleStyleSheet()
@@ -372,22 +360,20 @@ def create_pdf(meeting):
             styles["Normal"]
         ),
         Spacer(1, 12),
-        Paragraph(meeting["title"], styles["Heading1"]),
-        Paragraph(meeting["date"], styles["Normal"]),
-        Spacer(1, 10),
+        Paragraph(escape(meeting["title"]), styles["Heading1"]),
+        Paragraph(escape(meeting["date"]), styles["Normal"]),
         Paragraph("Meeting Summary", styles["Heading2"]),
         Paragraph(
-            meeting["summary"].replace("&", "&amp;"),
+            escape(meeting["summary"]),
             styles["BodyText"]
         ),
-        Spacer(1, 10),
         Paragraph("Key Decisions", styles["Heading2"])
     ]
 
     for decision in meeting["decisions"]:
         story.append(
             Paragraph(
-                "• " + str(decision).replace("&", "&amp;"),
+                "• " + escape(str(decision)),
                 styles["BodyText"]
             )
         )
@@ -397,17 +383,17 @@ def create_pdf(meeting):
     )
 
     table_data = [[
-        "Task", "Owner", "Deadline", "Priority",
-        "Status", "Confidence"
+        "Task", "Owner", "Deadline",
+        "Priority", "Status", "Confidence"
     ]]
 
     for _, row in meeting["tasks"].iterrows():
         table_data.append([
-            str(row["Task"]),
-            str(row["Responsible Person"]),
-            str(row["Deadline"]),
-            str(row["Priority"]),
-            str(row["Status"]),
+            Paragraph(escape(str(row["Task"])), styles["BodyText"]),
+            escape(str(row["Responsible Person"])),
+            escape(str(row["Deadline"])),
+            escape(str(row["Priority"])),
+            escape(str(row["Status"])),
             str(row["Confidence"]) + "%"
         ])
 
@@ -431,14 +417,13 @@ def create_pdf(meeting):
     ]))
 
     story.append(table)
-
-    document.build(story)
+    doc.build(story)
 
     return buffer.getvalue()
 
-# ------------------------------------------------------------
+# ============================================================
 # SIDEBAR
-# ------------------------------------------------------------
+# ============================================================
 
 with st.sidebar:
 
@@ -464,7 +449,7 @@ with st.sidebar:
         help="Enter your Google AI Studio API key."
     )
 
-    st.caption("Your API key is not stored in this application.")
+    st.caption("Your key is used for AI analysis. Never upload it to GitHub.")
 
     st.divider()
 
@@ -473,27 +458,27 @@ with st.sidebar:
         + " meetings in this session"
     )
 
-# ------------------------------------------------------------
-# HEADER
-# ------------------------------------------------------------
+# ============================================================
+# HERO
+# ============================================================
 
 st.markdown("""
 <div class="hero">
-  <div class="eyebrow">MEETING INTELLIGENCE, SIMPLIFIED</div>
-  <div class="hero-title">
-    Turn every meeting into
-    <span style="color:#aa9aff">momentum.</span>
-  </div>
-  <div class="hero-copy">
-    Transform conversations into summaries, decisions
-    and accountable next steps.
-  </div>
+    <div class="eyebrow">MEETING INTELLIGENCE, SIMPLIFIED</div>
+    <div class="hero-title">
+        Turn every meeting into
+        <span style="color:#aa9aff">momentum.</span>
+    </div>
+    <div class="hero-copy">
+        Transform conversations into summaries, decisions
+        and accountable next steps.
+    </div>
 </div>
 """, unsafe_allow_html=True)
 
-# ------------------------------------------------------------
+# ============================================================
 # DASHBOARD
-# ------------------------------------------------------------
+# ============================================================
 
 if page == "Dashboard":
 
@@ -538,7 +523,6 @@ if page == "Dashboard":
                 unsafe_allow_html=True
             )
 
-    st.write("")
     st.subheader("Welcome to your meeting workspace")
 
     st.info(
@@ -546,9 +530,11 @@ if page == "Dashboard":
     )
 
     if st.session_state.meetings:
+
         st.subheader("Recent meetings")
 
         for meeting in reversed(st.session_state.meetings[-5:]):
+
             with st.container(border=True):
                 st.markdown("**" + meeting["title"] + "**")
                 st.caption(
@@ -558,14 +544,16 @@ if page == "Dashboard":
                     + " action items"
                 )
 
-# ------------------------------------------------------------
+# ============================================================
 # NEW ANALYSIS
-# ------------------------------------------------------------
+# ============================================================
 
 elif page == "New Analysis":
 
-    st.markdown('<div class="kicker">01 / NEW MEETING</div>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="kicker">01 / NEW MEETING</div>',
+        unsafe_allow_html=True
+    )
 
     st.subheader("Start with a transcript")
 
@@ -578,14 +566,15 @@ elif page == "New Analysis":
         "Or paste your meeting transcript",
         height=250,
         placeholder=(
-            "Asha will complete the homepage by Friday.\n"
-            "Rahul will test the login flow tomorrow."
+            "Asha: Complete the homepage by Friday.\n"
+            "Rahul: I will finish it by Friday."
         )
     )
 
     transcript = transcript_input.strip()
 
     if uploaded_file is not None:
+
         try:
             uploaded_text = extract_uploaded_text(uploaded_file)
 
@@ -615,10 +604,10 @@ elif page == "New Analysis":
             st.warning("Enter your Gemini API key in the sidebar.")
 
         else:
+
             try:
-                with st.spinner(
-                    "MeetMind AI is analyzing your meeting..."
-                ):
+
+                with st.spinner("MeetMind AI is analyzing your meeting..."):
 
                     result = ai_analyze(
                         transcript,
@@ -644,38 +633,44 @@ elif page == "New Analysis":
                     }
 
                     st.session_state.meetings.append(meeting)
-                    st.session_state.latest_meeting = meeting
-                    st.session_state.current_transcript = transcript
+                    st.session_state.latest_meeting_id = meeting["id"]
 
                 st.success("Meeting analyzed successfully!")
 
             except Exception as error:
                 st.error("Analysis failed: " + str(error))
 
-    meeting = st.session_state.latest_meeting
+    latest = next(
+        (
+            m for m in st.session_state.meetings
+            if m["id"] == st.session_state.latest_meeting_id
+        ),
+        None
+    )
 
-    if meeting:
+    if latest:
 
         st.divider()
         st.subheader("AI Meeting Summary")
-        st.write(meeting["summary"])
+        st.write(latest["summary"])
 
         st.subheader("Key Decisions")
 
-        for decision in meeting["decisions"]:
+        for decision in latest["decisions"]:
             st.markdown("- " + str(decision))
 
         st.subheader("Extracted Action Items")
 
         st.dataframe(
-            meeting["tasks"],
+            latest["tasks"],
             use_container_width=True,
             hide_index=True
         )
 
-        if not meeting["tasks"].empty:
-            flagged = meeting["tasks"][
-                meeting["tasks"]["Validation"].str.startswith(
+        if not latest["tasks"].empty:
+
+            flagged = latest["tasks"][
+                latest["tasks"]["Validation"].str.startswith(
                     "Needs review"
                 )
             ]
@@ -688,7 +683,7 @@ elif page == "New Analysis":
 
         st.download_button(
             "Download PDF Report",
-            data=create_pdf(meeting),
+            data=create_pdf(latest),
             file_name="MeetMind_AI_Report.pdf",
             mime="application/pdf",
             type="primary"
@@ -696,22 +691,24 @@ elif page == "New Analysis":
 
         st.download_button(
             "Download Action Items CSV",
-            data=meeting["tasks"].to_csv(index=False),
+            data=latest["tasks"].to_csv(index=False),
             file_name="MeetMind_AI_Action_Items.csv",
             mime="text/csv"
         )
 
         with st.expander("View original transcript"):
-            st.text(meeting["transcript"])
+            st.text(latest["transcript"])
 
-# ------------------------------------------------------------
-# ACTION ITEM WORKSPACE
-# ------------------------------------------------------------
+# ============================================================
+# ACTION ITEMS
+# ============================================================
 
 elif page == "Action Items":
 
-    st.markdown('<div class="kicker">02 / TASK MANAGEMENT</div>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="kicker">02 / TASK MANAGEMENT</div>',
+        unsafe_allow_html=True
+    )
 
     st.subheader("Action-item workspace")
 
@@ -747,9 +744,7 @@ elif page == "Action Items":
                     options=["High", "Medium", "Low"]
                 ),
                 "Status": st.column_config.SelectboxColumn(
-                    options=[
-                        "Pending", "In Progress", "Completed"
-                    ]
+                    options=["Pending", "In Progress", "Completed"]
                 ),
                 "Confidence": st.column_config.NumberColumn(
                     disabled=True
@@ -760,7 +755,6 @@ elif page == "Action Items":
             }
         )
 
-        # Save edited task fields back into session history
         cursor = 0
 
         for meeting in st.session_state.meetings:
@@ -768,6 +762,7 @@ elif page == "Action Items":
             count = len(meeting["tasks"])
 
             if count:
+
                 updated = edited.iloc[
                     cursor:cursor + count
                 ].copy()
@@ -779,9 +774,7 @@ elif page == "Action Items":
                     "Priority",
                     "Status"
                 ]:
-                    meeting["tasks"][col] = (
-                        updated[col].values
-                    )
+                    meeting["tasks"][col] = updated[col].values
 
                 cursor += count
 
@@ -795,14 +788,16 @@ elif page == "Action Items":
     else:
         st.info("Analyze a meeting to see your action items.")
 
-# ------------------------------------------------------------
+# ============================================================
 # MEETING HISTORY
-# ------------------------------------------------------------
+# ============================================================
 
 elif page == "Meeting History":
 
-    st.markdown('<div class="kicker">03 / YOUR MEETINGS</div>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="kicker">03 / YOUR MEETINGS</div>',
+        unsafe_allow_html=True
+    )
 
     st.subheader("Meeting history")
 
@@ -857,21 +852,22 @@ elif page == "Meeting History":
             mime="application/pdf"
         )
 
-# ------------------------------------------------------------
-# EVALUATION MODULE
-# ------------------------------------------------------------
+# ============================================================
+# EVALUATION
+# ============================================================
 
 elif page == "Evaluation":
 
-    st.markdown('<div class="kicker">04 / MODEL EVALUATION</div>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="kicker">04 / MODEL EVALUATION</div>',
+        unsafe_allow_html=True
+    )
 
     st.subheader("Evaluate action-item extraction")
 
     st.write(
-        "Compare AI-extracted tasks with manually prepared "
-        "reference tasks. This gives a transparent evaluation "
-        "of extraction performance."
+        "Compare AI-extracted tasks with manually verified "
+        "reference tasks."
     )
 
     if not st.session_state.meetings:
@@ -880,30 +876,24 @@ elif page == "Evaluation":
 
     else:
 
-        meeting_options = {
+        options = {
             m["id"]: m["title"] + " — " + m["date"]
             for m in st.session_state.meetings
         }
 
-        selected_id = st.selectbox(
+        selected = st.selectbox(
             "Choose analyzed meeting",
-            list(meeting_options.keys()),
-            format_func=lambda x: meeting_options[x]
+            list(options.keys()),
+            format_func=lambda x: options[x]
         )
 
-        selected_meeting = next(
+        meeting = next(
             m for m in st.session_state.meetings
-            if m["id"] == selected_id
-        )
-
-        st.write(
-            "Enter the correct action-item task descriptions "
-            "below, one per line. These are your manually "
-            "verified reference answers."
+            if m["id"] == selected
         )
 
         reference_text = st.text_area(
-            "Reference action items",
+            "Reference action items (one task per line)",
             height=180,
             placeholder=(
                 "Prepare the project report\n"
@@ -922,72 +912,61 @@ elif page == "Evaluation":
 
             predictions = [
                 re.sub(r"\s+", " ", str(x)).strip().casefold()
-                for x in selected_meeting["tasks"]["Task"].tolist()
+                for x in meeting["tasks"]["Task"].tolist()
                 if str(x).strip()
             ]
 
             if not references:
 
-                st.warning(
-                    "Enter at least one reference action item."
-                )
+                st.warning("Enter at least one reference task.")
 
             else:
 
-                matched = set(references) & set(predictions)
+                remaining = predictions.copy()
+                true_positive = 0
 
-                true_positive = len(matched)
+                for reference in references:
+                    if reference in remaining:
+                        true_positive += 1
+                        remaining.remove(reference)
+
                 false_positive = len(predictions) - true_positive
                 false_negative = len(references) - true_positive
 
                 precision = (
-                    true_positive /
-                    (true_positive + false_positive)
+                    true_positive / (true_positive + false_positive)
                     if true_positive + false_positive else 0
                 )
 
                 recall = (
-                    true_positive /
-                    (true_positive + false_negative)
+                    true_positive / (true_positive + false_negative)
                     if true_positive + false_negative else 0
                 )
 
                 f1 = (
-                    2 * precision * recall /
-                    (precision + recall)
+                    2 * precision * recall / (precision + recall)
                     if precision + recall else 0
                 )
 
                 c1, c2, c3 = st.columns(3)
 
-                c1.metric(
-                    "Precision",
-                    f"{precision * 100:.1f}%"
-                )
-
-                c2.metric(
-                    "Recall",
-                    f"{recall * 100:.1f}%"
-                )
-
-                c3.metric(
-                    "F1 Score",
-                    f"{f1 * 100:.1f}%"
-                )
+                c1.metric("Precision", f"{precision * 100:.1f}%")
+                c2.metric("Recall", f"{recall * 100:.1f}%")
+                c3.metric("F1 Score", f"{f1 * 100:.1f}%")
 
                 st.caption(
                     "Exact normalized task-text matching is used. "
-                    "This is an evaluation of the selected transcript, "
-                    "not a universal model accuracy score."
+                    "These metrics evaluate this transcript only, "
+                    "not universal model accuracy."
                 )
 
-                st.write("Matched action items:", true_positive)
+                st.write("Matched tasks:", true_positive)
                 st.write("Extra predicted tasks:", false_positive)
                 st.write("Missed reference tasks:", false_negative)
 
-# ------------------------------------------------------------
+# ============================================================
 # FOOTER
-# ------------------------------------------------------------
+# ============================================================
 
 st.markdown("""
 <div style="
