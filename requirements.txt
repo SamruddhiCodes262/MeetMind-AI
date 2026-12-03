@@ -1,3 +1,0 @@
-streamlit
-pandas
-google-genai>=3.7.0
