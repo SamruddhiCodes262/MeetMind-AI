@@ -92,8 +92,7 @@ defaults = {
     "summary": "",
     "decisions": [],
     "speaker_segments": [],
-    "meeting_history": [],
-    "evaluation": None
+    "meeting_history": []
 }
 
 for key, value in defaults.items():
@@ -150,7 +149,6 @@ def segment_transcript(transcript):
                 "speaker": match.group(1).strip(),
                 "statement": match.group(2).strip()
             })
-
         else:
             segments.append({
                 "speaker": "Unknown",
@@ -174,12 +172,10 @@ def validate_deadline(deadline):
         return "Not specified", "Missing deadline"
 
     deadline = str(deadline).strip()
-
     current_date = datetime.now()
 
     parsed = None
 
-    # Try common date formats first
     formats = [
         "%d %B %Y",
         "%d %b %Y",
@@ -194,7 +190,6 @@ def validate_deadline(deadline):
         try:
             parsed = datetime.strptime(deadline, fmt)
 
-            # If the year was not provided, use current year
             if "%Y" not in fmt:
                 parsed = parsed.replace(
                     year=current_date.year
@@ -205,8 +200,6 @@ def validate_deadline(deadline):
         except ValueError:
             continue
 
-    # Handle relative expressions such as tomorrow,
-    # next Friday, today and next week
     if parsed is None:
         parsed = dateparser.parse(
             deadline,
@@ -255,27 +248,33 @@ def validate_owner(owner):
 # DUPLICATE DETECTION
 # ==================================================
 
+def normalize_task(task):
+    return re.sub(
+        r"\W+",
+        " ",
+        str(task).lower()
+    ).strip()
+
 def detect_duplicates(tasks):
 
     results = []
 
     for i, task in enumerate(tasks):
 
-        task_text = re.sub(
-            r"\W+",
-            " ",
-            str(task.get("task", "")).lower()
-        ).strip()
+        task_text = normalize_task(
+            task.get("task", "")
+        )
 
         duplicate_of = ""
 
         for j in range(i):
 
-            previous = re.sub(
-                r"\W+",
-                " ",
-                str(tasks[j].get("task", "")).lower()
-            ).strip()
+            previous = normalize_task(
+                tasks[j].get("task", "")
+            )
+
+            if not task_text or not previous:
+                continue
 
             similarity = SequenceMatcher(
                 None,
@@ -283,10 +282,7 @@ def detect_duplicates(tasks):
                 previous
             ).ratio()
 
-            if task_text and (
-                task_text == previous
-                or similarity >= 0.85
-            ):
+            if task_text == previous or similarity >= 0.85:
                 duplicate_of = f"Task {j + 1}"
                 break
 
@@ -370,9 +366,9 @@ def analyze_meeting(transcript, segments):
     prompt = f"""
 You are an intelligent AI meeting assistant.
 
-Analyze the meeting transcript and extract its information.
+Analyze the meeting transcript carefully.
 
-Return ONLY valid JSON using this format:
+Return ONLY valid JSON in this format:
 
 {{
   "summary": "Concise meeting summary",
@@ -395,16 +391,19 @@ Return ONLY valid JSON using this format:
 IMPORTANT INSTRUCTIONS:
 
 1. Extract genuine tasks and commitments.
-2. Identify the correct person responsible.
+2. Identify the correct responsible speaker.
 3. Do not invent owners or deadlines.
 4. Use Unassigned when the owner is missing.
 5. Use Not specified when a deadline is missing.
-6. Preserve the exact deadline expression.
-7. Extract decisions separately.
-8. Do not silently remove repeated action items.
-9. Include confidence for every task.
-10. Use only information supported by the transcript.
-11. Keep similar but genuinely different tasks separate.
+6. Preserve the original deadline expression.
+7. Extract decisions separately from action items.
+8. NEVER silently remove repeated action items.
+9. If the same task is explicitly assigned or repeated
+   in separate statements, retain each occurrence.
+10. Do not merge similar but genuinely different tasks.
+11. Include confidence for every task.
+12. Use only information supported by the transcript.
+13. Include the original supporting statement as evidence.
 
 TRANSCRIPT SEGMENTED BY SPEAKER:
 
@@ -452,12 +451,7 @@ def make_pdf(summary, decisions, tasks):
 
             if len(line + " " + word) > 90:
 
-                pdf.drawString(
-                    45,
-                    y,
-                    line
-                )
-
+                pdf.drawString(45, y, line)
                 y -= 16
                 line = word
 
@@ -465,29 +459,16 @@ def make_pdf(summary, decisions, tasks):
                 line = (line + " " + word).strip()
 
         if line:
-
-            pdf.drawString(
-                45,
-                y,
-                line
-            )
-
+            pdf.drawString(45, y, line)
             y -= 18
 
         if y < 65:
-
             pdf.showPage()
             y = height - 50
 
-    pdf.setTitle(
-        "MeetMind AI Meeting Report"
-    )
+    pdf.setTitle("MeetMind AI Meeting Report")
 
-    pdf.setFont(
-        "Helvetica-Bold",
-        18
-    )
-
+    pdf.setFont("Helvetica-Bold", 18)
     pdf.drawString(
         45,
         y,
@@ -508,10 +489,7 @@ def make_pdf(summary, decisions, tasks):
 
     y -= 10
 
-    write_line(
-        "ACTION ITEMS AND VALIDATION",
-        13
-    )
+    write_line("ACTION ITEMS AND VALIDATION", 13)
 
     for task in tasks:
 
@@ -528,7 +506,8 @@ def make_pdf(summary, decisions, tasks):
         )
 
         write_line(
-            "Validated deadline: " + str(task.get("validated_deadline", ""))
+            "Validated deadline: " +
+            str(task.get("validated_deadline", ""))
         )
 
         write_line(
@@ -540,7 +519,8 @@ def make_pdf(summary, decisions, tasks):
         )
 
         write_line(
-            "Duplicate check: " + str(task.get("duplicate_check", ""))
+            "Duplicate check: " +
+            str(task.get("duplicate_check", ""))
         )
 
         write_line(
@@ -554,7 +534,6 @@ def make_pdf(summary, decisions, tasks):
         y -= 8
 
     pdf.save()
-
     buffer.seek(0)
 
     return buffer
@@ -586,18 +565,14 @@ tab1, tab2, tab3 = st.tabs([
 
 with tab1:
 
-    st.subheader(
-        "Upload Meeting Transcript"
-    )
+    st.subheader("Upload Meeting Transcript")
 
     uploaded_file = st.file_uploader(
         "Upload PDF or TXT",
         type=["pdf", "txt"]
     )
 
-    uploaded_text = extract_text(
-        uploaded_file
-    )
+    uploaded_text = extract_text(uploaded_file)
 
     pasted_text = st.text_area(
         "Or paste your meeting transcript here",
@@ -607,10 +582,7 @@ with tab1:
         )
     )
 
-    transcript = (
-        pasted_text.strip()
-        or uploaded_text.strip()
-    )
+    transcript = pasted_text.strip() or uploaded_text.strip()
 
     if st.button(
         "✨ Analyze Meeting",
@@ -631,9 +603,7 @@ with tab1:
 
                 try:
 
-                    segments = segment_transcript(
-                        transcript
-                    )
+                    segments = segment_transcript(transcript)
 
                     result = analyze_meeting(
                         transcript,
@@ -643,13 +613,11 @@ with tab1:
                     st.session_state.speaker_segments = segments
 
                     st.session_state.summary = result.get(
-                        "summary",
-                        ""
+                        "summary", ""
                     )
 
                     st.session_state.decisions = result.get(
-                        "decisions",
-                        []
+                        "decisions", []
                     )
 
                     st.session_state.tasks = process_tasks(
@@ -660,9 +628,7 @@ with tab1:
                         "date": datetime.now().strftime(
                             "%d-%m-%Y %H:%M"
                         ),
-                        "tasks": len(
-                            st.session_state.tasks
-                        )
+                        "tasks": len(st.session_state.tasks)
                     })
 
                     st.success(
@@ -679,42 +645,24 @@ with tab1:
 
         st.divider()
 
-        st.subheader(
-            "📝 Meeting Summary"
-        )
+        st.subheader("📝 Meeting Summary")
+        st.write(st.session_state.summary)
 
-        st.write(
-            st.session_state.summary
-        )
-
-        st.subheader(
-            "🎤 Speaker-wise Segmentation"
-        )
+        st.subheader("🎤 Speaker-wise Segmentation")
 
         st.dataframe(
-            pd.DataFrame(
-                st.session_state.speaker_segments
-            ),
+            pd.DataFrame(st.session_state.speaker_segments),
             use_container_width=True
         )
 
-        st.subheader(
-            "🎯 Key Decisions"
-        )
+        st.subheader("🎯 Key Decisions")
 
         for decision in st.session_state.decisions:
+            st.markdown(f"- {decision}")
 
-            st.markdown(
-                f"- {decision}"
-            )
+        st.subheader("✅ Extracted Action Items")
 
-        st.subheader(
-            "✅ Extracted Action Items"
-        )
-
-        df = pd.DataFrame(
-            st.session_state.tasks
-        )
+        df = pd.DataFrame(st.session_state.tasks)
 
         if not df.empty:
 
@@ -725,7 +673,6 @@ with tab1:
                 key="task_editor"
             )
 
-            # Revalidate edited tasks
             st.session_state.tasks = process_tasks(
                 edited_df.to_dict("records")
             )
@@ -755,31 +702,14 @@ with tab1:
                 for t in tasks
             )
 
-            st.subheader(
-                "⚠️ Validation Results"
-            )
+            st.subheader("⚠️ Validation Results")
 
             c1, c2, c3, c4 = st.columns(4)
 
-            c1.metric(
-                "Missing Owners",
-                missing_owners
-            )
-
-            c2.metric(
-                "Missing Deadlines",
-                missing_dates
-            )
-
-            c3.metric(
-                "Invalid / Past Dates",
-                invalid_dates
-            )
-
-            c4.metric(
-                "Possible Duplicates",
-                duplicates
-            )
+            c1.metric("Missing Owners", missing_owners)
+            c2.metric("Missing Deadlines", missing_dates)
+            c3.metric("Invalid / Past Dates", invalid_dates)
+            c4.metric("Possible Duplicates", duplicates)
 
             if (
                 missing_owners
@@ -787,23 +717,18 @@ with tab1:
                 or invalid_dates
                 or duplicates
             ):
-
                 st.warning(
                     "Some tasks need human review. "
                     "Check the validation columns."
                 )
-
             else:
-
                 st.success(
                     "All task validation checks passed."
                 )
 
             st.download_button(
                 "⬇️ Download CSV",
-                data=pd.DataFrame(
-                    tasks
-                ).to_csv(
+                data=pd.DataFrame(tasks).to_csv(
                     index=False
                 ).encode("utf-8"),
                 file_name="meetmind_action_items.csv",
@@ -829,9 +754,7 @@ with tab1:
 
 with tab2:
 
-    st.subheader(
-        "📊 Meeting Dashboard"
-    )
+    st.subheader("📊 Meeting Dashboard")
 
     tasks = st.session_state.tasks
 
@@ -846,30 +769,15 @@ with tab2:
 
     c1, c2, c3 = st.columns(3)
 
-    c1.metric(
-        "Total Tasks",
-        total
-    )
+    c1.metric("Total Tasks", total)
+    c2.metric("Completed", completed)
+    c3.metric("Pending", pending)
 
-    c2.metric(
-        "Completed",
-        completed
-    )
-
-    c3.metric(
-        "Pending",
-        pending
-    )
-
-    st.subheader(
-        "Validation Overview"
-    )
+    st.subheader("Validation Overview")
 
     if tasks:
 
-        validation_df = pd.DataFrame(
-            tasks
-        )
+        validation_df = pd.DataFrame(tasks)
 
         st.dataframe(
             validation_df[[
@@ -887,16 +795,12 @@ with tab2:
             "Analyze a meeting to populate the dashboard."
         )
 
-    st.subheader(
-        "Meeting History"
-    )
+    st.subheader("Meeting History")
 
     if st.session_state.meeting_history:
 
         st.dataframe(
-            pd.DataFrame(
-                st.session_state.meeting_history
-            ),
+            pd.DataFrame(st.session_state.meeting_history),
             use_container_width=True
         )
 
@@ -912,9 +816,7 @@ with tab2:
 
 with tab3:
 
-    st.subheader(
-        "🧪 Extraction Accuracy Evaluation"
-    )
+    st.subheader("🧪 Extraction Accuracy Evaluation")
 
     st.write(
         "Compare AI-extracted tasks with manually prepared "
@@ -930,26 +832,16 @@ with tab3:
         )
     )
 
-    if st.button(
-        "Calculate Evaluation"
-    ):
+    if st.button("Calculate Evaluation"):
 
         predicted = [
-            re.sub(
-                r"\W+",
-                "",
-                str(t.get("task", "")).lower()
-            )
+            normalize_task(t.get("task", ""))
             for t in st.session_state.tasks
             if t.get("task")
         ]
 
         reference = [
-            re.sub(
-                r"\W+",
-                "",
-                line.lower()
-            )
+            normalize_task(line)
             for line in reference_text.splitlines()
             if line.strip()
         ]
@@ -957,17 +849,9 @@ with tab3:
         predicted_set = set(predicted)
         reference_set = set(reference)
 
-        tp = len(
-            predicted_set & reference_set
-        )
-
-        fp = len(
-            predicted_set - reference_set
-        )
-
-        fn = len(
-            reference_set - predicted_set
-        )
+        tp = len(predicted_set & reference_set)
+        fp = len(predicted_set - reference_set)
+        fn = len(reference_set - predicted_set)
 
         precision = (
             tp / (tp + fp)
@@ -986,32 +870,13 @@ with tab3:
 
         c1, c2, c3 = st.columns(3)
 
-        c1.metric(
-            "Precision",
-            f"{precision * 100:.1f}%"
-        )
+        c1.metric("Precision", f"{precision * 100:.1f}%")
+        c2.metric("Recall", f"{recall * 100:.1f}%")
+        c3.metric("F1 Score", f"{f1 * 100:.1f}%")
 
-        c2.metric(
-            "Recall",
-            f"{recall * 100:.1f}%"
-        )
-
-        c3.metric(
-            "F1 Score",
-            f"{f1 * 100:.1f}%"
-        )
-
-        st.write(
-            f"Correctly matched tasks: {tp}"
-        )
-
-        st.write(
-            f"Extra predicted tasks: {fp}"
-        )
-
-        st.write(
-            f"Missed reference tasks: {fn}"
-        )
+        st.write(f"Correctly matched tasks: {tp}")
+        st.write(f"Extra predicted tasks: {fp}")
+        st.write(f"Missed reference tasks: {fn}")
 
         st.caption(
             "This uses exact normalized task-text matching. "
