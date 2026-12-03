@@ -5,9 +5,11 @@ import json
 import os
 import re
 import io
-from datetime import datetime
+from datetime import datetime, date
+from difflib import SequenceMatcher
 from google import genai
 from pypdf import PdfReader
+import dateparser
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
@@ -16,6 +18,8 @@ st.set_page_config(
     page_icon="🧠",
     layout="wide"
 )
+
+# ---------------- DESIGN ----------------
 
 st.markdown("""
 <style>
@@ -62,36 +66,39 @@ with st.sidebar:
             type="password"
         )
 
-    st.info("Upload a meeting transcript or paste meeting text to extract action items.")
+    st.info("Convert meeting conversations into structured tasks.")
 
 if not api_key:
-    st.warning("Please add GEMINI_API_KEY in Streamlit Secrets to continue.")
+    st.warning("Add GEMINI_API_KEY in Streamlit Secrets to continue.")
     st.stop()
 
 client = genai.Client(api_key=api_key)
 
 # ---------------- SESSION STATE ----------------
 
-if "tasks" not in st.session_state:
-    st.session_state.tasks = []
+defaults = {
+    "tasks": [],
+    "summary": "",
+    "decisions": [],
+    "speaker_segments": [],
+    "meeting_history": [],
+    "evaluation": None
+}
 
-if "summary" not in st.session_state:
-    st.session_state.summary = ""
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
-if "decisions" not in st.session_state:
-    st.session_state.decisions = []
-
-if "meeting_history" not in st.session_state:
-    st.session_state.meeting_history = []
-
-# ---------------- HELPER FUNCTIONS ----------------
+# ---------------- FILE EXTRACTION ----------------
 
 def extract_text(uploaded_file):
     if uploaded_file is None:
         return ""
 
     if uploaded_file.name.lower().endswith(".txt"):
-        return uploaded_file.getvalue().decode("utf-8", errors="ignore")
+        return uploaded_file.getvalue().decode(
+            "utf-8", errors="ignore"
+        )
 
     if uploaded_file.name.lower().endswith(".pdf"):
         reader = PdfReader(uploaded_file)
@@ -102,6 +109,107 @@ def extract_text(uploaded_file):
 
     return ""
 
+# ---------------- SPEAKER SEGMENTATION ----------------
+
+def segment_transcript(transcript):
+    segments = []
+
+    for line in transcript.splitlines():
+        line = line.strip()
+
+        if not line:
+            continue
+
+        match = re.match(
+            r"^([A-Za-z][A-Za-z .'-]{0,40}):\s*(.+)$",
+            line
+        )
+
+        if match:
+            segments.append({
+                "speaker": match.group(1).strip(),
+                "statement": match.group(2).strip()
+            })
+        else:
+            segments.append({
+                "speaker": "Unknown",
+                "statement": line
+            })
+
+    return segments
+
+# ---------------- DATE VALIDATION ----------------
+
+def validate_deadline(deadline):
+    if not deadline or str(deadline).strip().lower() in [
+        "not specified", "none", "unknown", ""
+    ]:
+        return "Missing deadline", "Review required"
+
+    deadline = str(deadline).strip()
+
+    parsed = dateparser.parse(
+        deadline,
+        settings={
+            "RELATIVE_BASE": datetime.now(),
+            "PREFER_DATES_FROM": "future",
+            "STRICT_PARSING": True
+        }
+    )
+
+    if parsed is None:
+        return "Unrecognized date", "Review required"
+
+    parsed_date = parsed.date()
+
+    if parsed_date < date.today():
+        return parsed_date.strftime("%d %b %Y"), "Past deadline"
+
+    return parsed_date.strftime("%d %b %Y"), "Valid"
+
+# ---------------- OWNER VALIDATION ----------------
+
+def validate_owner(owner):
+    if not owner or str(owner).strip().lower() in [
+        "unassigned", "not specified", "none", "unknown", ""
+    ]:
+        return "Missing owner"
+
+    return "Assigned"
+
+# ---------------- DUPLICATE DETECTION ----------------
+
+def detect_duplicates(tasks):
+    results = []
+
+    for i, task in enumerate(tasks):
+        task_text = str(task.get("task", "")).strip().lower()
+        duplicate_of = ""
+
+        for j in range(i):
+            previous = str(
+                tasks[j].get("task", "")
+            ).strip().lower()
+
+            similarity = SequenceMatcher(
+                None, task_text, previous
+            ).ratio()
+
+            if task_text == previous or similarity >= 0.85:
+                duplicate_of = f"Task {j + 1}"
+                break
+
+        task["duplicate_check"] = (
+            f"Possible duplicate of {duplicate_of}"
+            if duplicate_of else "Unique"
+        )
+
+        results.append(task)
+
+    return results
+
+# ---------------- GEMINI ANALYSIS ----------------
+
 def clean_json(text):
     text = text.strip()
     text = re.sub(r"^```json\s*", "", text)
@@ -109,58 +217,49 @@ def clean_json(text):
     text = re.sub(r"\s*```$", "", text)
     return text.strip()
 
-def remove_duplicates(tasks):
-    unique = []
-    seen = set()
+def analyze_meeting(transcript, segments):
+    speaker_text = "\n".join(
+        f"{item['speaker']}: {item['statement']}"
+        for item in segments
+    )
 
-    for task in tasks:
-        key = re.sub(
-            r"\W+", "",
-            str(task.get("task", "")).lower()
-        )
-
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(task)
-
-    return unique
-
-def analyze_meeting(transcript):
     prompt = f"""
-You are an AI meeting assistant.
+You are an intelligent meeting action-item extraction assistant.
 
-Analyze the following meeting transcript.
+Analyze the meeting transcript carefully.
 
-Return ONLY valid JSON in this format:
+Return ONLY valid JSON in this exact format:
 
 {{
-  "summary": "Short meeting summary",
-  "decisions": [
-    "Decision 1"
-  ],
+  "summary": "Concise meeting summary",
+  "decisions": ["Decision 1"],
   "action_items": [
     {{
-      "task": "Specific task",
-      "owner": "Person responsible or Unassigned",
-      "deadline": "Date or Not specified",
+      "task": "Specific action item",
+      "owner": "Responsible speaker name or Unassigned",
+      "deadline": "Exact deadline expression or Not specified",
       "priority": "High, Medium, or Low",
       "status": "Pending",
       "confidence": "High, Medium, or Low",
-      "evidence": "Short supporting phrase from transcript"
+      "evidence": "Supporting statement from transcript"
     }}
   ]
 }}
 
-Rules:
-- Extract only genuine action items.
-- Do not invent owners or deadlines.
-- Use Unassigned when no owner is mentioned.
-- Use Not specified when no deadline is mentioned.
-- Avoid duplicate tasks.
-- Keep task descriptions clear and specific.
+Instructions:
+1. Extract genuine tasks and commitments only.
+2. Identify the correct speaker responsible for each task.
+3. Do not invent owners or deadlines.
+4. Use Unassigned if no owner can be identified.
+5. Use Not specified if no deadline is mentioned.
+6. Preserve the original deadline expression.
+7. Identify decisions separately from action items.
+8. Do not create duplicate tasks.
+9. Include a confidence level for every task.
+10. Use only information supported by the transcript.
 
-TRANSCRIPT:
-{transcript}
+TRANSCRIPT SEGMENTED BY SPEAKER:
+{speaker_text}
 """
 
     response = client.interactions.create(
@@ -168,8 +267,32 @@ TRANSCRIPT:
         input=prompt
     )
 
-    result = clean_json(response.output_text)
-    return json.loads(result)
+    return json.loads(clean_json(response.output_text))
+
+# ---------------- TASK PROCESSING ----------------
+
+def process_tasks(tasks):
+    processed = []
+
+    for task in tasks:
+        task = dict(task)
+
+        task["owner_check"] = validate_owner(
+            task.get("owner", "")
+        )
+
+        normalized_date, date_status = validate_deadline(
+            task.get("deadline", "")
+        )
+
+        task["validated_deadline"] = normalized_date
+        task["date_check"] = date_status
+
+        processed.append(task)
+
+    return detect_duplicates(processed)
+
+# ---------------- PDF REPORT ----------------
 
 def make_pdf(summary, decisions, tasks):
     buffer = io.BytesIO()
@@ -179,13 +302,13 @@ def make_pdf(summary, decisions, tasks):
 
     def write_line(text, font_size=10):
         nonlocal y
-        pdf.setFont("Helvetica", font_size)
 
+        pdf.setFont("Helvetica", font_size)
         words = str(text).split()
         line = ""
 
         for word in words:
-            if len(line + " " + word) > 95:
+            if len(line + " " + word) > 90:
                 pdf.drawString(45, y, line)
                 y -= 16
                 line = word
@@ -196,11 +319,12 @@ def make_pdf(summary, decisions, tasks):
             pdf.drawString(45, y, line)
             y -= 18
 
-        if y < 60:
+        if y < 65:
             pdf.showPage()
             y = height - 50
 
     pdf.setTitle("MeetMind AI Meeting Report")
+
     pdf.setFont("Helvetica-Bold", 18)
     pdf.drawString(45, y, "MeetMind AI - Meeting Report")
     y -= 35
@@ -210,22 +334,28 @@ def make_pdf(summary, decisions, tasks):
     y -= 10
 
     write_line("KEY DECISIONS", 13)
+
     for decision in decisions:
         write_line("- " + str(decision))
 
     y -= 10
-    write_line("ACTION ITEMS", 13)
+    write_line("ACTION ITEMS AND VALIDATION", 13)
 
     for task in tasks:
         write_line("Task: " + str(task.get("task", "")))
         write_line("Owner: " + str(task.get("owner", "")))
         write_line("Deadline: " + str(task.get("deadline", "")))
+        write_line("Validated date: " + str(task.get("validated_deadline", "")))
+        write_line("Date check: " + str(task.get("date_check", "")))
+        write_line("Owner check: " + str(task.get("owner_check", "")))
+        write_line("Duplicate check: " + str(task.get("duplicate_check", "")))
         write_line("Priority: " + str(task.get("priority", "")))
         write_line("Status: " + str(task.get("status", "")))
-        y -= 5
+        y -= 8
 
     pdf.save()
     buffer.seek(0)
+
     return buffer
 
 # ---------------- HEADER ----------------
@@ -233,8 +363,8 @@ def make_pdf(summary, decisions, tasks):
 st.title("🧠 MeetMind AI")
 st.markdown("### Transform meeting conversations into organized action plans.")
 st.write(
-    "Upload your meeting transcript or paste the conversation "
-    "to generate summaries, decisions, and assigned tasks."
+    "Upload a transcript or paste meeting text to generate "
+    "summaries, decisions and validated action items."
 )
 
 tab1, tab2, tab3 = st.tabs([
@@ -253,36 +383,40 @@ with tab1:
         type=["pdf", "txt"]
     )
 
-    transcript = extract_text(uploaded_file) if uploaded_file else ""
-
-    st.markdown("**Or paste your meeting transcript below:**")
+    uploaded_text = extract_text(uploaded_file)
 
     pasted_text = st.text_area(
-        "Meeting transcript",
+        "Or paste your meeting transcript here",
+        value="",
         height=220,
-        placeholder="Paste your meeting conversation here..."
+        placeholder="Example: Priya: I will complete the report by Friday."
     )
 
-    if pasted_text.strip():
-        transcript = pasted_text.strip()
+    transcript = pasted_text.strip() or uploaded_text.strip()
 
     if st.button("✨ Analyze Meeting", use_container_width=True):
-        if not transcript.strip():
-            st.error("Please upload a transcript or paste meeting text.")
+        if not transcript:
+            st.error("Please upload a file or paste a transcript.")
         else:
-            with st.spinner("MeetMind AI is analyzing your meeting..."):
+            with st.spinner("Analyzing and validating your meeting..."):
                 try:
-                    result = analyze_meeting(transcript)
+                    segments = segment_transcript(transcript)
 
+                    result = analyze_meeting(
+                        transcript,
+                        segments
+                    )
+
+                    st.session_state.speaker_segments = segments
                     st.session_state.summary = result.get("summary", "")
                     st.session_state.decisions = result.get("decisions", [])
-                    st.session_state.tasks = remove_duplicates(
+
+                    st.session_state.tasks = process_tasks(
                         result.get("action_items", [])
                     )
 
                     st.session_state.meeting_history.append({
                         "date": datetime.now().strftime("%d-%m-%Y %H:%M"),
-                        "summary": st.session_state.summary,
                         "tasks": len(st.session_state.tasks)
                     })
 
@@ -293,10 +427,19 @@ with tab1:
 
     if st.session_state.summary:
         st.divider()
+
         st.subheader("📝 Meeting Summary")
         st.write(st.session_state.summary)
 
+        st.subheader("🎤 Speaker-wise Segmentation")
+
+        st.dataframe(
+            pd.DataFrame(st.session_state.speaker_segments),
+            use_container_width=True
+        )
+
         st.subheader("🎯 Key Decisions")
+
         for decision in st.session_state.decisions:
             st.markdown(f"- {decision}")
 
@@ -312,29 +455,56 @@ with tab1:
                 key="task_editor"
             )
 
-            st.session_state.tasks = edited_df.to_dict("records")
-
-            missing_owner = sum(
-                1 for task in st.session_state.tasks
-                if str(task.get("owner", "")).lower() in
-                ["unassigned", "", "none"]
+            # Revalidate edited rows
+            st.session_state.tasks = process_tasks(
+                edited_df.to_dict("records")
             )
 
-            missing_deadline = sum(
-                1 for task in st.session_state.tasks
-                if str(task.get("deadline", "")).lower() in
-                ["not specified", "", "none"]
+            tasks = st.session_state.tasks
+
+            missing_owners = sum(
+                t["owner_check"] == "Missing owner"
+                for t in tasks
             )
 
-            st.markdown("### ⚠️ Review Required")
+            missing_dates = sum(
+                t["date_check"] == "Missing deadline"
+                for t in tasks
+            )
 
-            col1, col2 = st.columns(2)
-            col1.metric("Missing Owners", missing_owner)
-            col2.metric("Missing Deadlines", missing_deadline)
+            invalid_dates = sum(
+                t["date_check"] in [
+                    "Unrecognized date", "Past deadline"
+                ]
+                for t in tasks
+            )
+
+            duplicates = sum(
+                t["duplicate_check"] != "Unique"
+                for t in tasks
+            )
+
+            st.subheader("⚠️ Validation Results")
+
+            c1, c2, c3, c4 = st.columns(4)
+
+            c1.metric("Missing Owners", missing_owners)
+            c2.metric("Missing Dates", missing_dates)
+            c3.metric("Invalid/Past Dates", invalid_dates)
+            c4.metric("Possible Duplicates", duplicates)
+
+            if missing_owners or missing_dates or invalid_dates or duplicates:
+                st.warning(
+                    "Some tasks need human review. Check the validation columns."
+                )
+            else:
+                st.success("All task validation checks passed.")
 
             st.download_button(
                 "⬇️ Download CSV",
-                data=edited_df.to_csv(index=False).encode("utf-8"),
+                data=pd.DataFrame(tasks).to_csv(
+                    index=False
+                ).encode("utf-8"),
                 file_name="meetmind_action_items.csv",
                 mime="text/csv"
             )
@@ -342,7 +512,7 @@ with tab1:
             pdf_file = make_pdf(
                 st.session_state.summary,
                 st.session_state.decisions,
-                st.session_state.tasks
+                tasks
             )
 
             st.download_button(
@@ -357,19 +527,38 @@ with tab1:
 with tab2:
     st.subheader("📊 Meeting Dashboard")
 
-    total_tasks = len(st.session_state.tasks)
+    tasks = st.session_state.tasks
+
+    total = len(tasks)
 
     completed = sum(
-        1 for task in st.session_state.tasks
-        if str(task.get("status", "")).lower() == "completed"
+        str(t.get("status", "")).lower() == "completed"
+        for t in tasks
     )
 
-    pending = total_tasks - completed
+    pending = total - completed
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Total Action Items", total_tasks)
-    col2.metric("Completed", completed)
-    col3.metric("Pending", pending)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total Tasks", total)
+    c2.metric("Completed", completed)
+    c3.metric("Pending", pending)
+
+    st.subheader("Validation Overview")
+
+    if tasks:
+        validation_df = pd.DataFrame(tasks)
+
+        st.dataframe(
+            validation_df[[
+                "task",
+                "owner_check",
+                "date_check",
+                "duplicate_check"
+            ]],
+            use_container_width=True
+        )
+    else:
+        st.info("Analyze a meeting to populate the dashboard.")
 
     st.subheader("Meeting History")
 
@@ -379,27 +568,34 @@ with tab2:
             use_container_width=True
         )
     else:
-        st.info("Your meeting history will appear here after analysis.")
+        st.info("Meeting history will appear here after analysis.")
 
 # ---------------- EVALUATION ----------------
 
 with tab3:
-    st.subheader("🧪 Action Item Evaluation")
+    st.subheader("🧪 Extraction Accuracy Evaluation")
 
     st.write(
-        "Compare the AI-extracted action items with manually prepared "
-        "reference action items to calculate precision, recall, and F1."
+        "Compare AI-extracted tasks with manually prepared reference tasks."
     )
 
     reference_text = st.text_area(
         "Enter reference action items (one per line)",
-        placeholder="Prepare the project report\nSend the meeting minutes"
+        placeholder=(
+            "Complete the project report\n"
+            "Send the meeting minutes\n"
+            "Test the application"
+        )
     )
 
     if st.button("Calculate Evaluation"):
         predicted = [
-            re.sub(r"\W+", "", str(task.get("task", "")).lower())
-            for task in st.session_state.tasks
+            re.sub(
+                r"\W+", "",
+                str(t.get("task", "")).lower()
+            )
+            for t in st.session_state.tasks
+            if t.get("task")
         ]
 
         reference = [
@@ -408,27 +604,35 @@ with tab3:
             if line.strip()
         ]
 
-        matched = set(predicted) & set(reference)
+        predicted_set = set(predicted)
+        reference_set = set(reference)
 
-        tp = len(matched)
-        fp = len(set(predicted) - set(reference))
-        fn = len(set(reference) - set(predicted))
+        tp = len(predicted_set & reference_set)
+        fp = len(predicted_set - reference_set)
+        fn = len(reference_set - predicted_set)
 
         precision = tp / (tp + fp) if tp + fp else 0
         recall = tp / (tp + fn) if tp + fn else 0
+
         f1 = (
             2 * precision * recall / (precision + recall)
             if precision + recall else 0
         )
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Precision", f"{precision * 100:.1f}%")
-        col2.metric("Recall", f"{recall * 100:.1f}%")
-        col3.metric("F1 Score", f"{f1 * 100:.1f}%")
+        c1, c2, c3 = st.columns(3)
 
-        st.write(f"Matched: {tp}")
-        st.write(f"Extra predictions: {fp}")
-        st.write(f"Missed reference items: {fn}")
+        c1.metric("Precision", f"{precision * 100:.1f}%")
+        c2.metric("Recall", f"{recall * 100:.1f}%")
+        c3.metric("F1 Score", f"{f1 * 100:.1f}%")
+
+        st.write(f"Correctly matched tasks: {tp}")
+        st.write(f"Extra predicted tasks: {fp}")
+        st.write(f"Missed reference tasks: {fn}")
+
+        st.caption(
+            "This is exact normalized task-text matching. "
+            "It is a sample-based evaluation, not a universal model accuracy score."
+        )
 
 st.divider()
 st.caption("MeetMind AI | AI-powered Meeting Action-Item Extractor")
