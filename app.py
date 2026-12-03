@@ -1,466 +1,434 @@
 
 import streamlit as st
-import joblib
-import csv
+import pandas as pd
+import json
 import os
-import uuid
+import re
+import io
 from datetime import datetime
-
-# -----------------------------------------
-# 1. PAGE CONFIGURATION
-# -----------------------------------------
+from google import genai
+from pypdf import PdfReader
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 
 st.set_page_config(
-    page_title="ResolveAI",
-    page_icon="🤖",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_title="MeetMind AI",
+    page_icon="🧠",
+    layout="wide"
 )
-
-# -----------------------------------------
-# 2. CUSTOM DESIGN
-# -----------------------------------------
 
 st.markdown("""
 <style>
 .stApp {
-    background-color: #f5f7fc;
+    background: linear-gradient(135deg, #100b24, #21113c, #32164b);
+    color: white;
 }
-
-.block-container {
-    padding-top: 2rem;
-}
-
-[data-testid="stSidebar"] {
-    background-color: #101b35;
-}
-
-[data-testid="stSidebar"] * {
+h1, h2, h3, p, label {
     color: white !important;
 }
-
-.hero {
-    background: linear-gradient(120deg, #172554, #4338ca);
-    padding: 35px;
-    border-radius: 18px;
+[data-testid="stSidebar"] {
+    background-color: #170e2b;
+}
+.stButton button {
+    background: linear-gradient(90deg, #8b5cf6, #c084fc);
     color: white;
-    margin-bottom: 25px;
+    border: none;
+    border-radius: 10px;
+    font-weight: bold;
 }
-
-.hero h1 {
-    color: white;
-    font-size: 42px;
-    margin-bottom: 8px;
+div[data-testid="stMetric"] {
+    background-color: #291b43;
+    padding: 15px;
+    border-radius: 12px;
 }
-
-.hero p {
-    color: #e0e7ff;
-    font-size: 17px;
-}
-
 </style>
 """, unsafe_allow_html=True)
 
-# -----------------------------------------
-# 3. LOAD AI MODELS
-# -----------------------------------------
+# ---------------- API KEY ----------------
 
-@st.cache_resource
-def load_models():
-    return joblib.load("ticket_triage_models.pkl")
-
-models = load_models()
-
-vectorizer = models["vectorizer"]
-category_model = models["category_model"]
-category_encoder = models["category_encoder"]
-urgency_model = models["urgency_model"]
-urgency_encoder = models["urgency_encoder"]
-
-# -----------------------------------------
-# 4. SUPPORT TEAM ASSIGNMENT
-# -----------------------------------------
-
-teams = {
-    "Account": "Account Support Team",
-    "Billing": "Billing Support Team",
-    "Product": "Product Support Team",
-    "Technical": "Technical Support Team"
-}
-
-# -----------------------------------------
-# 5. SESSION STATE
-# -----------------------------------------
-
-if "tickets" not in st.session_state:
-    st.session_state.tickets = []
-
-if "prediction" not in st.session_state:
-    st.session_state.prediction = None
-
-if "review_submitted" not in st.session_state:
-    st.session_state.review_submitted = False
-
-# -----------------------------------------
-# 6. SIDEBAR NAVIGATION
-# -----------------------------------------
-
-st.sidebar.title("🤖 ResolveAI")
-st.sidebar.markdown("---")
-
-page = st.sidebar.radio(
-    "Navigation",
-    ["Dashboard", "New Complaint"],
-    key="navigation"
+api_key = st.secrets.get(
+    "GEMINI_API_KEY",
+    os.getenv("GEMINI_API_KEY", "")
 )
 
-# -----------------------------------------
-# 7. DASHBOARD
-# -----------------------------------------
+with st.sidebar:
+    st.title("🧠 MeetMind AI")
+    st.caption("Your intelligent meeting assistant")
+    st.divider()
 
-if page == "Dashboard":
+    if not api_key:
+        api_key = st.text_input(
+            "Enter Gemini API Key",
+            type="password"
+        )
 
-    st.markdown("""
-    <div class="hero">
-        <h1>🤖 ResolveAI</h1>
-        <p>Smart Customer Support Ticket Triage</p>
-    </div>
-    """, unsafe_allow_html=True)
+    st.info("Upload a meeting transcript or paste meeting text to extract action items.")
 
-    st.header("Dashboard")
+if not api_key:
+    st.warning("Please add GEMINI_API_KEY in Streamlit Secrets to continue.")
+    st.stop()
 
-    total_tickets = len(st.session_state.tickets)
+client = genai.Client(api_key=api_key)
 
-    high_priority = sum(
-        1 for ticket in st.session_state.tickets
-        if ticket["urgency"] == "High"
+# ---------------- SESSION STATE ----------------
+
+if "tasks" not in st.session_state:
+    st.session_state.tasks = []
+
+if "summary" not in st.session_state:
+    st.session_state.summary = ""
+
+if "decisions" not in st.session_state:
+    st.session_state.decisions = []
+
+if "meeting_history" not in st.session_state:
+    st.session_state.meeting_history = []
+
+# ---------------- HELPER FUNCTIONS ----------------
+
+def extract_text(uploaded_file):
+    if uploaded_file is None:
+        return ""
+
+    if uploaded_file.name.lower().endswith(".txt"):
+        return uploaded_file.getvalue().decode("utf-8", errors="ignore")
+
+    if uploaded_file.name.lower().endswith(".pdf"):
+        reader = PdfReader(uploaded_file)
+        return "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
+
+    return ""
+
+def clean_json(text):
+    text = text.strip()
+    text = re.sub(r"^```json\s*", "", text)
+    text = re.sub(r"^```\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+def remove_duplicates(tasks):
+    unique = []
+    seen = set()
+
+    for task in tasks:
+        key = re.sub(
+            r"\W+", "",
+            str(task.get("task", "")).lower()
+        )
+
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(task)
+
+    return unique
+
+def analyze_meeting(transcript):
+    prompt = f"""
+You are an AI meeting assistant.
+
+Analyze the following meeting transcript.
+
+Return ONLY valid JSON in this format:
+
+{{
+  "summary": "Short meeting summary",
+  "decisions": [
+    "Decision 1"
+  ],
+  "action_items": [
+    {{
+      "task": "Specific task",
+      "owner": "Person responsible or Unassigned",
+      "deadline": "Date or Not specified",
+      "priority": "High, Medium, or Low",
+      "status": "Pending",
+      "confidence": "High, Medium, or Low",
+      "evidence": "Short supporting phrase from transcript"
+    }}
+  ]
+}}
+
+Rules:
+- Extract only genuine action items.
+- Do not invent owners or deadlines.
+- Use Unassigned when no owner is mentioned.
+- Use Not specified when no deadline is mentioned.
+- Avoid duplicate tasks.
+- Keep task descriptions clear and specific.
+
+TRANSCRIPT:
+{transcript}
+"""
+
+    response = client.interactions.create(
+        model="gemini-3.5-flash-lite",
+        input=prompt
     )
 
-    pending_reviews = sum(
-        1 for ticket in st.session_state.tickets
-        if ticket["review_required"]
-        and not ticket.get("reviewed", False)
+    result = clean_json(response.output_text)
+    return json.loads(result)
+
+def make_pdf(summary, decisions, tasks):
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    y = height - 50
+
+    def write_line(text, font_size=10):
+        nonlocal y
+        pdf.setFont("Helvetica", font_size)
+
+        words = str(text).split()
+        line = ""
+
+        for word in words:
+            if len(line + " " + word) > 95:
+                pdf.drawString(45, y, line)
+                y -= 16
+                line = word
+            else:
+                line = (line + " " + word).strip()
+
+        if line:
+            pdf.drawString(45, y, line)
+            y -= 18
+
+        if y < 60:
+            pdf.showPage()
+            y = height - 50
+
+    pdf.setTitle("MeetMind AI Meeting Report")
+    pdf.setFont("Helvetica-Bold", 18)
+    pdf.drawString(45, y, "MeetMind AI - Meeting Report")
+    y -= 35
+
+    write_line("MEETING SUMMARY", 13)
+    write_line(summary)
+    y -= 10
+
+    write_line("KEY DECISIONS", 13)
+    for decision in decisions:
+        write_line("- " + str(decision))
+
+    y -= 10
+    write_line("ACTION ITEMS", 13)
+
+    for task in tasks:
+        write_line("Task: " + str(task.get("task", "")))
+        write_line("Owner: " + str(task.get("owner", "")))
+        write_line("Deadline: " + str(task.get("deadline", "")))
+        write_line("Priority: " + str(task.get("priority", "")))
+        write_line("Status: " + str(task.get("status", "")))
+        y -= 5
+
+    pdf.save()
+    buffer.seek(0)
+    return buffer
+
+# ---------------- HEADER ----------------
+
+st.title("🧠 MeetMind AI")
+st.markdown("### Transform meeting conversations into organized action plans.")
+st.write(
+    "Upload your meeting transcript or paste the conversation "
+    "to generate summaries, decisions, and assigned tasks."
+)
+
+tab1, tab2, tab3 = st.tabs([
+    "📋 Meeting Analysis",
+    "📊 Dashboard",
+    "🧪 Evaluation"
+])
+
+# ---------------- MEETING ANALYSIS ----------------
+
+with tab1:
+    st.subheader("Upload Meeting Transcript")
+
+    uploaded_file = st.file_uploader(
+        "Upload PDF or TXT",
+        type=["pdf", "txt"]
     )
+
+    transcript = extract_text(uploaded_file) if uploaded_file else ""
+
+    st.markdown("**Or paste your meeting transcript below:**")
+
+    pasted_text = st.text_area(
+        "Meeting transcript",
+        height=220,
+        placeholder="Paste your meeting conversation here..."
+    )
+
+    if pasted_text.strip():
+        transcript = pasted_text.strip()
+
+    if st.button("✨ Analyze Meeting", use_container_width=True):
+        if not transcript.strip():
+            st.error("Please upload a transcript or paste meeting text.")
+        else:
+            with st.spinner("MeetMind AI is analyzing your meeting..."):
+                try:
+                    result = analyze_meeting(transcript)
+
+                    st.session_state.summary = result.get("summary", "")
+                    st.session_state.decisions = result.get("decisions", [])
+                    st.session_state.tasks = remove_duplicates(
+                        result.get("action_items", [])
+                    )
+
+                    st.session_state.meeting_history.append({
+                        "date": datetime.now().strftime("%d-%m-%Y %H:%M"),
+                        "summary": st.session_state.summary,
+                        "tasks": len(st.session_state.tasks)
+                    })
+
+                    st.success("Meeting analyzed successfully!")
+
+                except Exception as e:
+                    st.error(f"Analysis failed: {e}")
+
+    if st.session_state.summary:
+        st.divider()
+        st.subheader("📝 Meeting Summary")
+        st.write(st.session_state.summary)
+
+        st.subheader("🎯 Key Decisions")
+        for decision in st.session_state.decisions:
+            st.markdown(f"- {decision}")
+
+        st.subheader("✅ Extracted Action Items")
+
+        df = pd.DataFrame(st.session_state.tasks)
+
+        if not df.empty:
+            edited_df = st.data_editor(
+                df,
+                use_container_width=True,
+                num_rows="dynamic",
+                key="task_editor"
+            )
+
+            st.session_state.tasks = edited_df.to_dict("records")
+
+            missing_owner = sum(
+                1 for task in st.session_state.tasks
+                if str(task.get("owner", "")).lower() in
+                ["unassigned", "", "none"]
+            )
+
+            missing_deadline = sum(
+                1 for task in st.session_state.tasks
+                if str(task.get("deadline", "")).lower() in
+                ["not specified", "", "none"]
+            )
+
+            st.markdown("### ⚠️ Review Required")
+
+            col1, col2 = st.columns(2)
+            col1.metric("Missing Owners", missing_owner)
+            col2.metric("Missing Deadlines", missing_deadline)
+
+            st.download_button(
+                "⬇️ Download CSV",
+                data=edited_df.to_csv(index=False).encode("utf-8"),
+                file_name="meetmind_action_items.csv",
+                mime="text/csv"
+            )
+
+            pdf_file = make_pdf(
+                st.session_state.summary,
+                st.session_state.decisions,
+                st.session_state.tasks
+            )
+
+            st.download_button(
+                "⬇️ Download PDF Report",
+                data=pdf_file,
+                file_name="meetmind_meeting_report.pdf",
+                mime="application/pdf"
+            )
+
+# ---------------- DASHBOARD ----------------
+
+with tab2:
+    st.subheader("📊 Meeting Dashboard")
+
+    total_tasks = len(st.session_state.tasks)
+
+    completed = sum(
+        1 for task in st.session_state.tasks
+        if str(task.get("status", "")).lower() == "completed"
+    )
+
+    pending = total_tasks - completed
 
     col1, col2, col3 = st.columns(3)
+    col1.metric("Total Action Items", total_tasks)
+    col2.metric("Completed", completed)
+    col3.metric("Pending", pending)
 
-    col1.metric("Total Tickets", total_tickets)
-    col2.metric("High Priority", high_priority)
-    col3.metric("Pending Reviews", pending_reviews)
+    st.subheader("Meeting History")
 
-    st.markdown("---")
+    if st.session_state.meeting_history:
+        st.dataframe(
+            pd.DataFrame(st.session_state.meeting_history),
+            use_container_width=True
+        )
+    else:
+        st.info("Your meeting history will appear here after analysis.")
 
-    st.subheader("Create a New Support Ticket")
+# ---------------- EVALUATION ----------------
+
+with tab3:
+    st.subheader("🧪 Action Item Evaluation")
 
     st.write(
-        "Enter a customer complaint to get an AI-powered prediction."
+        "Compare the AI-extracted action items with manually prepared "
+        "reference action items to calculate precision, recall, and F1."
     )
 
-    st.info("Select 'New Complaint' from the sidebar to get started.")
-
-# -----------------------------------------
-# 8. NEW CUSTOMER COMPLAINT
-# -----------------------------------------
-
-elif page == "New Complaint":
-
-    st.title("New Customer Complaint")
-
-    st.write(
-        "Enter customer details and describe the issue below."
+    reference_text = st.text_area(
+        "Enter reference action items (one per line)",
+        placeholder="Prepare the project report\nSend the meeting minutes"
     )
 
-    with st.form("complaint_form"):
+    if st.button("Calculate Evaluation"):
+        predicted = [
+            re.sub(r"\W+", "", str(task.get("task", "")).lower())
+            for task in st.session_state.tasks
+        ]
 
-        customer_name = st.text_input("Customer Name")
+        reference = [
+            re.sub(r"\W+", "", line.lower())
+            for line in reference_text.splitlines()
+            if line.strip()
+        ]
 
-        customer_email = st.text_input(
-            "Email Address (Optional)"
+        matched = set(predicted) & set(reference)
+
+        tp = len(matched)
+        fp = len(set(predicted) - set(reference))
+        fn = len(set(reference) - set(predicted))
+
+        precision = tp / (tp + fp) if tp + fp else 0
+        recall = tp / (tp + fn) if tp + fn else 0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall else 0
         )
 
-        complaint = st.text_area(
-            "Describe Your Complaint",
-            placeholder="Enter the customer's issue here..."
-        )
-
-        analyze = st.form_submit_button(
-            "Analyze Complaint",
-            type="primary"
-        )
-
-    # -------------------------------------
-    # 9. AI PREDICTION
-    # -------------------------------------
-
-    if analyze:
-
-        if not customer_name.strip():
-            st.error("Please enter the customer name.")
-
-        elif not complaint.strip():
-            st.error("Please enter a customer complaint.")
-
-        else:
-
-            complaint_vector = vectorizer.transform([complaint])
-
-            category_prediction = category_model.predict(
-                complaint_vector
-            )
-
-            urgency_prediction = urgency_model.predict(
-                complaint_vector
-            )
-
-            category = category_encoder.inverse_transform(
-                category_prediction
-            )[0]
-
-            urgency = urgency_encoder.inverse_transform(
-                urgency_prediction
-            )[0]
-
-            category_confidence = (
-                max(category_model.predict_proba(complaint_vector)[0])
-                * 100
-            )
-
-            urgency_confidence = (
-                max(urgency_model.predict_proba(complaint_vector)[0])
-                * 100
-            )
-
-            review_required = (
-                category_confidence < 60
-                or urgency_confidence < 60
-            )
-
-            ticket = {
-                "ticket_id": str(uuid.uuid4())[:8].upper(),
-                "customer_name": customer_name.strip(),
-                "customer_email": customer_email.strip(),
-                "complaint": complaint.strip(),
-                "category": category,
-                "urgency": urgency,
-                "category_confidence": category_confidence,
-                "urgency_confidence": urgency_confidence,
-                "review_required": review_required,
-                "reviewed": False
-            }
-
-            st.session_state.prediction = ticket
-            st.session_state.review_submitted = False
-
-            st.session_state.tickets.append(ticket)
-
-    # -------------------------------------
-    # 10. DISPLAY PREDICTION RESULTS
-    # -------------------------------------
-
-    if st.session_state.prediction:
-
-        result = st.session_state.prediction
-
-        st.markdown("---")
-
-        st.subheader("AI Prediction Results")
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-
-            st.markdown("#### Customer")
-
-            st.write(result["customer_name"])
-
-            st.markdown("#### Category")
-
-            st.info(result["category"])
-
-            st.markdown("#### Assigned Team")
-
-            st.write(
-                teams.get(
-                    result["category"],
-                    "General Support Team"
-                )
-            )
-
-        with col2:
-
-            st.markdown("#### Ticket ID")
-
-            st.write(result["ticket_id"])
-
-            st.markdown("#### Urgency")
-
-            if result["urgency"] == "High":
-                st.error(result["urgency"])
-
-            elif result["urgency"] == "Medium":
-                st.warning(result["urgency"])
-
-            else:
-                st.success(result["urgency"])
-
-        # ---------------------------------
-        # 11. CONFIDENCE SCORES
-        # ---------------------------------
-
-        st.markdown("### Confidence Scores")
-
-        st.write("Category Confidence")
-
-        st.progress(
-            int(result["category_confidence"])
-        )
-
-        st.write(
-            f'{result["category_confidence"]:.2f}%'
-        )
-
-        st.write("Urgency Confidence")
-
-        st.progress(
-            int(result["urgency_confidence"])
-        )
-
-        st.write(
-            f'{result["urgency_confidence"]:.2f}%'
-        )
-
-        # ---------------------------------
-        # 12. HUMAN REVIEW SYSTEM
-        # ---------------------------------
-
-        if result["review_required"]:
-
-            st.warning("Human Review Required")
-
-            if not result["reviewed"]:
-
-                st.subheader("Human Review Panel")
-
-                categories = [
-                    "Account",
-                    "Billing",
-                    "Product",
-                    "Technical"
-                ]
-
-                urgencies = [
-                    "Low",
-                    "Medium",
-                    "High"
-                ]
-
-                with st.form("human_review_form"):
-
-                    decision = st.radio(
-                        "Review Decision",
-                        [
-                            "Approve Prediction",
-                            "Reject Prediction"
-                        ]
-                    )
-
-                    corrected_category = st.selectbox(
-                        "Confirm or Correct Category",
-                        categories,
-                        index=categories.index(
-                            result["category"]
-                        )
-                    )
-
-                    corrected_urgency = st.selectbox(
-                        "Confirm or Correct Urgency",
-                        urgencies,
-                        index=urgencies.index(
-                            result["urgency"]
-                        )
-                    )
-
-                    submit_review = st.form_submit_button(
-                        "Submit Human Review",
-                        type="primary"
-                    )
-
-                if submit_review:
-
-                    file_name = "human_review_records.csv"
-
-                    file_exists = os.path.isfile(file_name)
-
-                    with open(
-                        file_name,
-                        "a",
-                        newline="",
-                        encoding="utf-8"
-                    ) as file:
-
-                        writer = csv.writer(file)
-
-                        if not file_exists:
-
-                            writer.writerow([
-                                "Date",
-                                "Ticket ID",
-                                "Customer Name",
-                                "Customer Email",
-                                "Complaint",
-                                "Predicted Category",
-                                "Predicted Urgency",
-                                "Review Decision",
-                                "Corrected Category",
-                                "Corrected Urgency"
-                            ])
-
-                        writer.writerow([
-                            datetime.now().strftime(
-                                "%Y-%m-%d %H:%M:%S"
-                            ),
-                            result["ticket_id"],
-                            result["customer_name"],
-                            result["customer_email"],
-                            result["complaint"],
-                            result["category"],
-                            result["urgency"],
-                            decision,
-                            corrected_category,
-                            corrected_urgency
-                        ])
-
-                    result["reviewed"] = True
-                    result["review_decision"] = decision
-                    result["final_category"] = corrected_category
-                    result["final_urgency"] = corrected_urgency
-
-                    st.session_state.review_submitted = True
-
-                    st.rerun()
-
-            else:
-
-                st.success(
-                    "Human Review Submitted Successfully!"
-                )
-
-                st.write(
-                    "Review Decision:",
-                    result["review_decision"]
-                )
-
-                st.write(
-                    "Final Category:",
-                    result["final_category"]
-                )
-
-                st.write(
-                    "Final Urgency:",
-                    result["final_urgency"]
-                )
-
-        else:
-
-            st.success("Automatically Assigned")
-
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Precision", f"{precision * 100:.1f}%")
+        col2.metric("Recall", f"{recall * 100:.1f}%")
+        col3.metric("F1 Score", f"{f1 * 100:.1f}%")
+
+        st.write(f"Matched: {tp}")
+        st.write(f"Extra predictions: {fp}")
+        st.write(f"Missed reference items: {fn}")
+
+st.divider()
+st.caption("MeetMind AI | AI-powered Meeting Action-Item Extractor")
